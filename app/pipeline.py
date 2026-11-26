@@ -3,6 +3,16 @@ from email.utils import parseaddr
 from app.gmail import PROCESSED_LABEL, Gmail, get_headers, get_body
 from app import db
 from app.guards import skip_reason
+from app.ai.decide import decide
+from app.gmail import (
+    ESCALATED_LABEL,
+    PROCESSED_LABEL,
+    Gmail,
+    get_body,
+    get_headers,
+    format_thread,
+    has_attachments,
+)
 
 logger = logging.getLogger(__name__)
 MAX_ATTEMPTS = 3
@@ -51,8 +61,23 @@ def process(gmail: Gmail, message_id: str) -> tuple[str, dict]:
 
     db.save_message(ticket_id, message_id, "in", sender, get_body(message))
 
-    sent = gmail.send_reply(message, ACKNOWLEDGEMENT)
-    db.save_message(ticket_id, sent["id"], "out", gmail.address, ACKNOWLEDGEMENT)
-    db.update_ticket(ticket_id, "answered")
+    thread = gmail.get_thread(message["threadId"])
+    if gmail.is_escalated(thread):
+        # A colleague owns this thread until they remove the needs-human label
+        return "skipped", {"reason": "thread is escalated"}
 
-    return "processed", {"action": "acknowledged"}
+    decision = decide(
+        format_thread(thread, gmail.address), has_attacthment=has_attachments(message)
+    )
+
+    sent = gmail.send_reply(message, decision.reply)
+    db.save_message(ticket_id, sent["id"], "out", gmail.address, decision.reply)
+    if decision.action == "escalate":
+        gmail.add_label(message_id, ESCALATED_LABEL)
+        db.update_ticket(
+            ticket_id, "escalated", decision.section, decision.proposed_action
+        )
+    else:
+        db.update_ticket(ticket_id, "answered", decision.section)
+
+    return "processed", decision.model_dump()
